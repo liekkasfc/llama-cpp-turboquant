@@ -2008,7 +2008,44 @@ static void convert_tool_responses_gemma4(json & messages) {
     messages = result;
 }
 
-static void func_args_not_string(json & messages) {
+static std::string fallback_arg_name_for_tool(const json & tools, const std::string & tool_name) {
+    if (!tools.is_array()) {
+        return "arguments";
+    }
+
+    for (const auto & tool : tools) {
+        if (!tool.is_object() || !tool.contains("function")) {
+            continue;
+        }
+
+        const auto & function = tool.at("function");
+        const std::string function_name = function.contains("name") && function.at("name").is_string()
+                                            ? function.at("name").get<std::string>()
+                                            : std::string();
+        if (function_name != tool_name) {
+            continue;
+        }
+
+        const auto parameters = function.contains("parameters") ? function.at("parameters") : json::object();
+        const auto properties = parameters.contains("properties") ? parameters.at("properties") : json::object();
+
+        if (parameters.contains("required") && parameters.at("required").is_array()) {
+            for (const auto & required : parameters.at("required")) {
+                if (required.is_string()) {
+                    return required.get<std::string>();
+                }
+            }
+        }
+
+        if (properties.is_object() && properties.size() == 1) {
+            return properties.begin().key();
+        }
+    }
+
+    return "arguments";
+}
+
+static void func_args_not_string(json & messages, const json & tools) {
     GGML_ASSERT(messages.is_array());
     for (auto & message : messages) {
         if (message.contains("tool_calls")) {
@@ -2016,10 +2053,17 @@ static void func_args_not_string(json & messages) {
                 if (tool_call.contains("function") && tool_call["function"].contains("arguments")) {
                     auto & args = tool_call["function"]["arguments"];
                     if (args.is_string()) {
+                        const std::string raw_args = args.get<std::string>();
                         try {
-                            args = json::parse(args.get<std::string>());
-                        } catch (const std::exception & e) {
-                            throw std::runtime_error("Failed to parse tool call arguments as JSON: " + std::string(e.what()));
+                            args = json::parse(raw_args);
+                        } catch (const std::exception &) {
+                            const auto & function = tool_call["function"];
+                            const std::string tool_name = function.contains("name") && function.at("name").is_string()
+                                                            ? function.at("name").get<std::string>()
+                                                            : std::string();
+                            args = json {
+                                { fallback_arg_name_for_tool(tools, tool_name), raw_args },
+                            };
                         }
                     }
                 }
@@ -2166,7 +2210,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     }
 
     if (tmpl.original_caps().supports_object_arguments) {
-        workaround::func_args_not_string(params.messages);
+        workaround::func_args_not_string(params.messages, params.tools);
     }
 
     params.generation_prompt = common_chat_templates_generation_prompt(tmpl, params);

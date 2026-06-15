@@ -12,6 +12,61 @@
 
 using json = nlohmann::ordered_json;
 
+static bool server_responses_split_namespace_tool_name(
+        const std::string & flat_name,
+        std::string & name_space,
+        std::string & name) {
+    static const std::string sep = "__";
+
+    const bool is_known_namespace_tool =
+        flat_name.rfind("mcp__", 0) == 0 ||
+        flat_name.rfind("codex_app__", 0) == 0 ||
+        flat_name.rfind("multi_agent_v1__", 0) == 0 ||
+        flat_name.rfind("image_gen__", 0) == 0 ||
+        flat_name.rfind("functions__", 0) == 0;
+
+    if (!is_known_namespace_tool) {
+        return false;
+    }
+
+    const size_t pos = flat_name.rfind(sep);
+    if (pos == std::string::npos || pos == 0 || pos + sep.size() >= flat_name.size()) {
+        return false;
+    }
+
+    name_space = flat_name.substr(0, pos);
+    name       = flat_name.substr(pos + sep.size());
+    return true;
+}
+
+static json server_responses_function_call_item(
+        const std::string & call_id,
+        const std::string & flat_name,
+        const std::string & arguments,
+        const std::string & status) {
+    json item = {
+        {"type",      "function_call"},
+        {"status",    status},
+        {"arguments", arguments},
+        {"call_id",   call_id},
+        {"name",      flat_name},
+    };
+
+    std::string name_space;
+    std::string name;
+    if (server_responses_split_namespace_tool_name(flat_name, name_space, name)) {
+        SRV_INF(
+            "tool diag: Responses function_call namespace shim flat='%s' namespace='%s' name='%s'\n",
+            flat_name.c_str(),
+            name_space.c_str(),
+            name.c_str());
+        item["namespace"] = name_space;
+        item["name"]      = name;
+    }
+
+    return item;
+}
+
 //
 // task_params
 //
@@ -961,13 +1016,12 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     }
 
     for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
-        output.push_back(json {
-            {"type",      "function_call"},
-            {"status",    "completed"},
-            {"arguments", tool_call.arguments},
-            {"call_id",   "fc_" + tool_call.id},
-            {"name",      tool_call.name},
-        });
+        SRV_INF("tool diag: emitting Responses function_call name='%s'\n", tool_call.name.c_str());
+        output.push_back(server_responses_function_call_item(
+            "fc_" + tool_call.id,
+            tool_call.name,
+            tool_call.arguments,
+            "completed"));
     }
 
     std::time_t t = std::time(0);
@@ -1060,13 +1114,12 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     }
 
     for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
-        const json output_item = {
-            {"type",      "function_call"},
-            {"status",    "completed"},
-            {"arguments", tool_call.arguments},
-            {"call_id",   "fc_" + tool_call.id},
-            {"name",      tool_call.name}
-        };
+        SRV_INF("tool diag: emitting Responses stream function_call name='%s'\n", tool_call.name.c_str());
+        const json output_item = server_responses_function_call_item(
+            "fc_" + tool_call.id,
+            tool_call.name,
+            tool_call.arguments,
+            "completed");
         server_sent_events.push_back(json {
             {"event", "response.output_item.done"},
             {"data", json {
@@ -1637,17 +1690,17 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
         }
 
         if (!diff.tool_call_delta.name.empty()) {
+            SRV_INF("tool diag: streaming Responses function_call name='%s'\n", diff.tool_call_delta.name.c_str());
+            const json output_item = server_responses_function_call_item(
+                "fc_" + diff.tool_call_delta.id,
+                diff.tool_call_delta.name,
+                "",
+                "in_progress");
             events.push_back(json {
                 {"event", "response.output_item.added"},
                 {"data", json {
                     {"type",  "response.output_item.added"},
-                    {"item", json {
-                        {"arguments", ""},
-                        {"call_id",   "fc_" + diff.tool_call_delta.id},
-                        {"name",      diff.tool_call_delta.name},
-                        {"type",      "function_call"},
-                        {"status",    "in_progress"},
-                    }},
+                    {"item", output_item},
                 }},
             });
             oai_resp_fc_id = diff.tool_call_delta.id;
